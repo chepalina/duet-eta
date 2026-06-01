@@ -103,7 +103,7 @@ class CascadeModelPredictor(ETAPredictor): ...   # v2 (опционально)
 
 **e) Версионирование модели — отложено до v2**
 
-В MVP не версионируем модели: в S3 артефакт `model.lgb` + sidecar `strata_k.parquet`, откат — ручная замена пары на предыдущую версию. В audit log пишем `model_loaded_at` (timestamp загрузки модели сервисом) — минимальная идентификация без оверхеда. Когда потребуется A/B сравнение или формальный rollback — добавим `model_version` опциональным полем API; контракт расширяемый, ломать не придётся.
+В MVP не версионируем модели: в Postgres лежат `model_artifact` (бинарь модели, bytea) + таблица `strata_k`, откат — ручная замена пары (флаг `is_active` / перезапись) на предыдущую версию. В audit log пишем `model_loaded_at` (timestamp загрузки модели сервисом) — минимальная идентификация без оверхеда. Когда потребуется A/B сравнение или формальный rollback — добавим `model_version` опциональным полем API; контракт расширяемый, ломать не придётся.
 
 ### 3.3 Замечание про связь T_wait и T_exec
 
@@ -252,17 +252,19 @@ remaining_eta = max(predicted_total − elapsed, min_floor)
                                       │
                                       ├─▶ Duet API (резолв таблицы → активные задачи; отсев fail/pause)
                                       │
-                                      ├─▶ Feature Store / Greenplum:
-                                      │       • офлайн-агрегаты (fs_*_agg, fs_strata_k)
+                                      ├─▶ Greenplum (офлайн-агрегаты fs_*_agg)
+                                      │
+                                      ├─▶ Postgres (serve-store):
                                       │       • endpoint_status (наполнение TBD, §10)
+                                      │       • strata_k (множители k50/k90)
+                                      │       • model_artifact (бинарь LightGBM, грузится на старте)
+                                      │       • audit_log (синхронный INSERT прогнозов)
                                       │
-                                      ├─▶ Predictor (LightGBM + strata_k из S3)
-                                      │
-                                      └─▶ Audit Log (Postgres, синхронный INSERT)
+                                      └─▶ Predictor (LightGBM in-process; модель + strata_k из Postgres)
 
         Offline:
-            Airflow ─ batch_features_daily ─▶ Feature Store (агрегаты)
-                    └ train_model          ─▶ S3 (model.lgb + strata_k.parquet)   # v1: однократно
+            Airflow ─ batch_features_daily ─▶ Greenplum (агрегаты)
+                    └ train_model          ─▶ Postgres (model_artifact + strata_k)   # v1: однократно
             endpoint_status ◀─ наполнение real-time-статусом — НЕ ОПРЕДЕЛЕНО (§10)
 ```
 
@@ -275,21 +277,22 @@ remaining_eta = max(predicted_total − elapsed, min_floor)
 | Feature Builder | Собирает FeatureVector из payload Duet API + офлайн-агрегатов Feature Store | Python |
 | Predictor | `ETAPredictor` интерфейс. v1: SingleModelPredictor (LightGBM L2 на log-таргете; p50/p90 через эмпирические множители `k50/k90`) | LightGBM |
 | Audit Log writer | Синхронный INSERT в Postgres `audit_log` (§6.9); только по спрогнозированным задачам | psycopg |
-| Feature Store | Офлайн-агрегаты по таблицам/эндпоинтам/очередям + таблица `endpoint_status` (наполнение TBD, §10), обновление батчами | Greenplum |
+| Feature Store (агрегаты) | Офлайн-агрегаты по таблицам/эндпоинтам/очередям, обновление батчами | Greenplum |
+| Serve store | `endpoint_status` (runtime, наполнение TBD §10), `strata_k`, `model_artifact` — serve-side чтение | Postgres |
 | Audit Log table | Append-only история инференсов, позже джойнится с фактом завершения для обучения и анализа | Postgres |
 | Airflow DAGs | `batch_features` (агрегаты — раз в сутки); `train_model` — однократно/по требованию | Airflow |
-| Model artifact | `model.lgb` + sidecar `strata_k.parquet` (множители квантилей) в S3. Без версионирования в MVP. | S3 |
+| Model artifact | `model_artifact` (бинарь LightGBM, bytea) + `strata_k` (множители квантилей). Без версионирования в MVP. | Postgres |
 
 ### 6.4 Что НЕ берём в MVP (специально под низкие RPS и быстрый старт)
 
 - Любой кэш (Redis / in-process) → в v1 не используем (единичные RPS)
 - Kafka producer для аудита → синхронный INSERT в Postgres
 - Stream Updater через Kafka → острые сигналы приходят в payload Duet API; состояние эндпоинта — из `endpoint_status` (§8.2)
-- Runtime State Store как отдельный сервис → не нужен; runtime-состояние эндпоинта вынесено в таблицу `endpoint_status` (§8.2) в Greenplum. Наполнение real-time-статусом — открытый вопрос (§10)
+- Runtime State Store как отдельный сервис → не нужен; runtime-состояние эндпоинта вынесено в таблицу `endpoint_status` (§8.2) в Postgres. Наполнение real-time-статусом — открытый вопрос (§10)
 - Async параллелизм по задачам → последовательная обработка
-- MLflow Model Registry → один файл `model.lgb` в S3
+- MLflow Model Registry → таблица `model_artifact` в Postgres (бинарь bytea)
 - Версионирование моделей → один артефакт, откат через ручную замену файла. В audit log пишем `model_loaded_at` для базовой идентификации.
-- Канареечный деплой моделей → прямая замена файла в S3 и перезапуск сервиса
+- Канареечный деплой моделей → замена строки `model_artifact` в Postgres (флаг `is_active`) и перезапуск сервиса
 
 ### 6.5 Поток обработки запроса
 
@@ -314,7 +317,7 @@ remaining_eta = max(predicted_total − elapsed, min_floor)
 
 - Один контейнер, Uvicorn workers=1
 - Health/readiness endpoints проверяют доступность Duet API и Feature Store
-- Конфиг через env: `DUET_API_URL`, `FEATURE_STORE_DSN`, `AUDIT_PG_DSN`, `MODEL_S3_PATH`
+- Конфиг через env: `DUET_API_URL`, `FEATURE_STORE_DSN` (Greenplum, агрегаты), `SERVE_PG_DSN` (Postgres: `audit_log`, `endpoint_status`, `strata_k`, `model_artifact`)
 - Структурное JSON логирование
 
 ### 6.8 Внешние зависимости и деградация
@@ -419,33 +422,40 @@ CREATE INDEX ON audit_log (inference_ts);
 - Модель обучается **один раз** на старте — на `done`-истории за последние 6 месяцев. Регулярного переобучения в v1 MVP нет (вынесено в v2, §10).
 - Запуск — разовый/ручной (Airflow `train_model` по требованию, не по расписанию). Инкрементального/онлайн-обучения нет.
 - **Гейт перед запуском в прод.** `train_model` гоняет валидацию (§7.4) и публикует артефакт, только если пройден порог над baseline. Не прошёл → не публикуем, разбираемся (бракованная модель в прод не уезжает).
-- Артефакт в S3: `model.lgb` + sidecar `strata_k.parquet` (множители `k50/k90` по стратам). Без версионирования (§3.2e); в audit log пишем `model_loaded_at`.
+- Артефакт в Postgres: `model_artifact` (бинарь LightGBM) + `strata_k` (множители `k50/k90` по стратам). Без версионирования (§3.2e); в audit log пишем `model_loaded_at`.
 - ⚠️ Статичная модель со временем дрейфует (меняются объёмы данных, инфраструктура). Мониторинг дрейфа и триггер ручного переобучения проектируем в секции 5.
 
 ---
 
 ## 8. Хранилище и батч-вычисление фичей (секция 4 дизайна — согласована)
 
-### 8.1 Движок
+### 8.1 Движки
 
-- **Feature Store — Greenplum** (там же исходные данные Доставки: `task`, `dump`, `endpoints`, `queues`, `task_status_history`). Батч считается рядом с источником, без перегона данных.
-- Audit Log — на Postgres (§6.9). При единичных RPS отдельный ClickHouse избыточен.
+- **Greenplum** — исходные данные Доставки (`task`, `dump`, `endpoints`, `queues`, `task_status_history`) + офлайн-агрегаты Feature Store (`fs_*_agg`). Батч считается рядом с источником, без перегона данных.
+- **Postgres** — serve-side хранилище: `endpoint_status`, `strata_k`, `model_artifact`, `audit_log` (§6.9). При единичных RPS точечные чтения/запись в Postgres достаточны; отдельный ClickHouse избыточен, S3 не нужен.
 
-### 8.2 Состав Feature Store
+### 8.2 Состав хранилищ
 
-Две группы по свежести:
+**Greenplum — офлайн-агрегаты** (читаются на serve как фичи, пересчёт раз в сутки):
 
-| Группа | Таблицы (грейн) | Содержимое | Refresh |
-|---|---|---|---|
-| Агрегаты (медленные) | `fs_table_agg` (`table_name`), `fs_endpoint_agg` (`endpoint_id`), `fs_queue_agg` (`queue_id`) | median/p90 duration, count, `historic_wait/exec_share` | раз в сутки |
-| Состояние эндпоинта | `endpoint_status` (`endpoint_id`) | операционный `status`, `recent_avg_duration_60m`, `error_rate_10m` | **наполнение не определено (§10)** |
-| Множители квантилей | `fs_strata_k` (`stratum_level`, `stratum_value`) | `k50`, `k90`, `n` | при `train_model` |
+| Таблица (грейн) | Содержимое |
+|---|---|
+| `fs_table_agg` (`table_name`), `fs_endpoint_agg` (`endpoint_id`), `fs_queue_agg` (`queue_id`) | median/p90 duration, count, `historic_wait/exec_share` |
 
-Острые сигналы (`queue_depth`, `priority`) в FS не хранятся — приходят в payload Duet API на запрос (§6.6).
+**Postgres — serve-side:**
+
+| Таблица (грейн) | Содержимое | Наполнение |
+|---|---|---|
+| `endpoint_status` (`endpoint_id`) | операционный `status`, `recent_avg_duration_60m`, `error_rate_10m` | **не определено (§10)** |
+| `strata_k` (`stratum_level`, `stratum_value`) | `k50`, `k90`, `n` | при `train_model` |
+| `model_artifact` | бинарь LightGBM (bytea) | при `train_model` |
+| `audit_log` | прогнозы (§6.9) | на каждый прогноз |
+
+Острые сигналы (`queue_depth`, `priority`) нигде не хранятся — приходят в payload Duet API на запрос (§6.6).
 
 > **Состояние эндпоинта «в моменте» нельзя взять из `task_status_history`** — она годится только для исторической реконструкции на обучении (§8.3). Для serve нужна отдельная таблица `endpoint_status` с real-time-статусом. **Источник и механизм её наполнения пока не определены** — открытый вопрос (§10); до его решения serve-значения runtime-фичей эндпоинта недоступны. Операционный `status` используется для отсева `fail`/`pause`-задач (§2.4), не как фича модели.
 
-**DDL `endpoint_status`** (структура задана, наполнение — TBD):
+**DDL `endpoint_status`** (Postgres; структура задана, наполнение — TBD):
 
 ```sql
 CREATE TABLE endpoint_status (
@@ -459,10 +469,10 @@ CREATE TABLE endpoint_status (
 -- НАПОЛНЕНИЕ НЕ ОПРЕДЕЛЕНО: источник real-time статуса эндпоинтов прорабатывается отдельно (§10).
 ```
 
-**DDL `fs_strata_k`** (контракт между `train_model` и сервисом):
+**DDL `strata_k`** (Postgres; контракт между `train_model` и сервисом):
 
 ```sql
-CREATE TABLE fs_strata_k (
+CREATE TABLE strata_k (
     stratum_level  text             NOT NULL,  -- 'endpoint' | 'endpoint_type' | 'global'
     stratum_value  text             NOT NULL,  -- '42' | 'greenplum' | '__all__'
     k50            double precision NOT NULL,  -- p50 = raw × k50
@@ -473,6 +483,18 @@ CREATE TABLE fs_strata_k (
 );
 ```
 
+**DDL `model_artifact`** (Postgres; бинарь модели грузится сервисом на старте):
+
+```sql
+CREATE TABLE model_artifact (
+    model_id     serial      PRIMARY KEY,
+    model_blob   bytea       NOT NULL,    -- сериализованная LightGBM
+    trained_at   timestamptz NOT NULL,
+    loaded_at    timestamptz,             -- = model_loaded_at в audit_log
+    is_active    boolean     NOT NULL DEFAULT true
+);
+```
+
 Лукап на serve — иерархический fallback с порогом `n ≥ 50` (§7.2):
 
 ```python
@@ -480,7 +502,7 @@ def lookup_k(endpoint_id, endpoint_type):
     for level, value in [('endpoint',      str(endpoint_id)),
                          ('endpoint_type', endpoint_type),
                          ('global',        '__all__')]:
-        row = fs_strata_k.get((level, value))
+        row = strata_k.get((level, value))
         if row and row.n >= 50:
             return row.k50, row.k90
     # строка ('global', '__all__') существует всегда → fallback гарантирован

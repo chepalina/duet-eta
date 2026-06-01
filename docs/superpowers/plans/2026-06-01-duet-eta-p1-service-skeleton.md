@@ -381,7 +381,7 @@ git commit -m "feat(p1): ETAPredictor protocol + StubPredictor"
 - Create: `duet_eta/features.py`
 - Test: `tests/test_features.py`
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 `tests/test_features.py`:
 ```python
@@ -425,12 +425,12 @@ def test_payload_passthrough():
     assert fv.low_history is False
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `poetry run pytest tests/test_features.py -v`
 Expected: FAIL with `ModuleNotFoundError: duet_eta.features`
 
-- [ ] **Step 3: Write minimal implementation**
+- [x] **Step 3: Write minimal implementation**
 
 `duet_eta/features.py`:
 ```python
@@ -458,12 +458,12 @@ def build_features(task: TaskContext) -> FeatureVector:
     )
 ```
 
-- [ ] **Step 4: Run test to verify it passes**
+- [x] **Step 4: Run test to verify it passes**
 
 Run: `poetry run pytest tests/test_features.py -v`
 Expected: PASS
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add duet_eta/features.py tests/test_features.py

@@ -258,7 +258,7 @@ remaining_eta = max(predicted_total − elapsed, min_floor)
                                       │
                                       ├─▶ Predictor (LightGBM + strata_k из S3)
                                       │
-                                      └─▶ Audit Log (ClickHouse, синхронный INSERT)
+                                      └─▶ Audit Log (Postgres, синхронный INSERT)
 
         Offline:
             Airflow ─ batch_features_daily ─▶ Feature Store (агрегаты)
@@ -273,18 +273,17 @@ remaining_eta = max(predicted_total − elapsed, min_floor)
 | HTTP API | Принимает запросы, валидирует, формирует ответ | FastAPI + Pydantic |
 | Resolver | Дёргает Duet API по `table_name [+ endpoint_id]`, получает активные задачи с контекстом | httpx |
 | Feature Builder | Собирает FeatureVector из payload Duet API + офлайн-агрегатов Feature Store | Python |
-| In-process cache | TTL 30s LRU, снимает дубли при пиках | `cachetools.TTLCache` |
 | Predictor | `ETAPredictor` интерфейс. v1: SingleModelPredictor (LightGBM L2 на log-таргете; p50/p90 через эмпирические множители `k50/k90`) | LightGBM |
-| Audit Log writer | Синхронный INSERT в ClickHouse: `{ts, request, features, prediction, model_loaded_at, task_id}` | clickhouse-driver |
+| Audit Log writer | Синхронный INSERT в Postgres `audit_log` (§6.9); только по спрогнозированным задачам | psycopg |
 | Feature Store | Офлайн-агрегаты по таблицам/эндпоинтам/очередям + таблица `endpoint_status` (наполнение TBD, §10), обновление батчами | Greenplum |
-| Audit Log table | Append-only история инференсов, позже джойнится с фактом завершения для обучения и анализа | ClickHouse |
+| Audit Log table | Append-only история инференсов, позже джойнится с фактом завершения для обучения и анализа | Postgres |
 | Airflow DAGs | `batch_features` (агрегаты — раз в сутки); `train_model` — однократно/по требованию | Airflow |
 | Model artifact | `model.lgb` + sidecar `strata_k.parquet` (множители квантилей) в S3. Без версионирования в MVP. | S3 |
 
 ### 6.4 Что НЕ берём в MVP (специально под низкие RPS и быстрый старт)
 
-- Redis cache → in-process dict с TTL
-- Kafka producer для аудита → синхронный INSERT в ClickHouse
+- Любой кэш (Redis / in-process) → в v1 не используем (единичные RPS)
+- Kafka producer для аудита → синхронный INSERT в Postgres
 - Stream Updater через Kafka → острые сигналы приходят в payload Duet API; состояние эндпоинта — из `endpoint_status` (§8.2)
 - Runtime State Store как отдельный сервис → не нужен; runtime-состояние эндпоинта вынесено в таблицу `endpoint_status` (§8.2) в Greenplum. Наполнение real-time-статусом — открытый вопрос (§10)
 - Async параллелизм по задачам → последовательная обработка
@@ -295,17 +294,16 @@ remaining_eta = max(predicted_total − elapsed, min_floor)
 ### 6.5 Поток обработки запроса
 
 1. HTTP API принимает `POST /v1/eta`
-2. In-process cache по `(table_name, endpoint_id)` — хит ⇒ ответ
-3. Resolver → Duet API `GET /tasks?table=...&active=true`; задачи на эндпоинтах в `fail`/`pause` отсекаются в `not_found`
-4. Если активных задач не осталось → ответ с `not_found`
-5. Для каждой задачи последовательно:
+2. Resolver → Duet API `GET /tasks?table=...&active=true`; задачи на эндпоинтах в `fail`/`pause` отсекаются в `not_found`
+3. Если активных задач не осталось → ответ с `not_found` (в `audit_log` **не пишем**)
+4. Для каждой задачи последовательно:
    - Feature Builder: payload + чтение агрегатов из Feature Store
-   - Predictor.predict() → `{T_total, p50, p90}`
+   - Predictor.predict() → `{raw, p50, p90}`
    - Поправка остатка через `elapsed` для всех активных статусов (§3.4)
    - Эвристический breakdown через `historic_wait_share`
-6. Агрегация для `super_task`
-7. INSERT в Audit Log
-8. Ответ клиенту
+5. Агрегация для `super_task`
+6. INSERT в `audit_log` (Postgres) — по строке на каждую спрогнозированную задачу (§6.9)
+7. Ответ клиенту
 
 ### 6.6 Runtime-фичи (упрощение под низкие RPS)
 
@@ -316,7 +314,7 @@ remaining_eta = max(predicted_total − elapsed, min_floor)
 
 - Один контейнер, Uvicorn workers=1
 - Health/readiness endpoints проверяют доступность Duet API и Feature Store
-- Конфиг через env: `DUET_API_URL`, `FEATURE_STORE_DSN`, `CLICKHOUSE_DSN`, `MODEL_S3_PATH`
+- Конфиг через env: `DUET_API_URL`, `FEATURE_STORE_DSN`, `AUDIT_PG_DSN`, `MODEL_S3_PATH`
 - Структурное JSON логирование
 
 ### 6.8 Внешние зависимости и деградация
@@ -327,6 +325,52 @@ remaining_eta = max(predicted_total − elapsed, min_floor)
 | Feature Store (агрегаты) | Глобальные дефолты (медианы по типам задач), точность падает, сервис работает |
 | `endpoint_status` (пустой/недоступен) | runtime-фичи эндпоинта = null; модель работает на статике + агрегатах. В v1 таблица пустая (наполнение TBD, §10) — штатный режим старта |
 | Audit Log | Логируем ошибку, ответ клиенту не блокируется |
+
+### 6.9 Audit-лог (Postgres)
+
+Назначение (§3.2c): контур «прогноз → факт → метрика» для оценки качества **статичной** модели, сбор обучающего датасета, дебаг.
+
+**Хранилище — Postgres** (v1). При единичных RPS append-only лог в Postgres достаточен; отдельный ClickHouse избыточен.
+
+**Политика записи:**
+- Строка пишется **по факту прогноза**. Кэша в v1 нет → строка на каждый разрешённый в задачу запрос.
+- `not_found` / `503` (прогноза нет) — **не пишем** (для ops такие случаи идут в access-лог, §6.7).
+- Поллинг → по строке на тик; для метрик качества дедуп до одной строки на задачу в аналитическом запросе.
+- Факт (`actual_total`) в строку не пишется — берётся join'ом `task_id → task_status_history` после завершения задачи.
+
+**DDL:**
+
+```sql
+CREATE TABLE audit_log (
+    inference_id          uuid PRIMARY KEY,
+    inference_ts          timestamptz       NOT NULL,  -- as_of прогноза
+    table_name            text              NOT NULL,
+    req_endpoint_id       int,
+    task_id               bigint            NOT NULL,
+    super_task_id         bigint,
+    endpoint_id           int               NOT NULL,
+    queue_id              int,
+    task_status           text              NOT NULL,   -- new/ready/running на момент прогноза
+    task_type             text,
+    task_sub_type         text,
+    created_dttm          timestamptz       NOT NULL,
+    features              jsonb             NOT NULL,    -- FeatureVector
+    raw_seconds           double precision  NOT NULL,
+    p50_seconds           double precision  NOT NULL,    -- = eta_seconds
+    p90_seconds           double precision  NOT NULL,
+    k50                   double precision,
+    k90                   double precision,
+    eta_wait              double precision,
+    eta_exec              double precision,
+    elapsed_seconds       double precision,
+    endpoint_status_seen  text,
+    queue_depth           int,
+    low_history           boolean,
+    model_loaded_at       timestamptz
+);
+CREATE INDEX ON audit_log (task_id);       -- join с фактом
+CREATE INDEX ON audit_log (inference_ts);
+```
 
 ---
 
@@ -385,7 +429,7 @@ remaining_eta = max(predicted_total − elapsed, min_floor)
 ### 8.1 Движок
 
 - **Feature Store — Greenplum** (там же исходные данные Доставки: `task`, `dump`, `endpoints`, `queues`, `task_status_history`). Батч считается рядом с источником, без перегона данных.
-- Audit Log остаётся на ClickHouse (§6.3). Две системы — осознанный выбор.
+- Audit Log — на Postgres (§6.9). При единичных RPS отдельный ClickHouse избыточен.
 
 ### 8.2 Состав Feature Store
 
@@ -463,7 +507,7 @@ def lookup_k(endpoint_id, endpoint_type):
 ### 8.5 Serve-time чтение
 
 - Сервис читает FS точечно по `(table_name, endpoint_id, queue_id)`; нет совпадения по ключу → иерархический fallback (§7.5).
-- Кэш TTL 30s (§6.3) снимает дубли при поллинге.
+- Кэша в v1 нет: каждый запрос — полный прогноз (единичные RPS, латентность с запасом, §6.1).
 - При недоступности FS — глобальные дефолты, сервис работает (§6.8).
 
 ---

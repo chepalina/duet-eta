@@ -252,20 +252,20 @@ remaining_eta = max(predicted_total − elapsed, min_floor)
                                       │
                                       ├─▶ Duet API (резолв таблицы → активные задачи; отсев fail/pause)
                                       │
-                                      ├─▶ Greenplum (офлайн-агрегаты fs_*_agg)
-                                      │
                                       ├─▶ Postgres (serve-store):
-                                      │       • endpoint_status (наполнение TBD, §10)
+                                      │       • fs_*_agg (офлайн-агрегаты)
+                                      │       • endpoint_status (наполнение TBD, §11)
                                       │       • strata_k (множители k50/k90)
                                       │       • model_artifact (бинарь LightGBM, грузится на старте)
                                       │       • audit_log (синхронный INSERT прогнозов)
                                       │
                                       └─▶ Predictor (LightGBM in-process; модель + strata_k из Postgres)
 
-        Offline:
-            Airflow ─ batch_features_daily ─▶ Greenplum (агрегаты)
-                    └ train_model          ─▶ Postgres (model_artifact + strata_k)   # v1: однократно
-            endpoint_status ◀─ наполнение real-time-статусом — НЕ ОПРЕДЕЛЕНО (§10)
+        Offline (serve в Greenplum не ходит):
+            Greenplum (исходные данные Доставки)
+              ├ Airflow batch_features_daily ─▶ Postgres (fs_*_agg)
+              └ Airflow train_model          ─▶ Postgres (model_artifact + strata_k)   # v1: однократно
+            endpoint_status ◀─ наполнение real-time-статусом — НЕ ОПРЕДЕЛЕНО (§11)
 ```
 
 ### 6.3 Компоненты
@@ -277,8 +277,9 @@ remaining_eta = max(predicted_total − elapsed, min_floor)
 | Feature Builder | Собирает FeatureVector из payload Duet API + офлайн-агрегатов Feature Store | Python |
 | Predictor | `ETAPredictor` интерфейс. v1: SingleModelPredictor (LightGBM L2 на log-таргете; p50/p90 через эмпирические множители `k50/k90`) | LightGBM |
 | Audit Log writer | Синхронный INSERT в Postgres `audit_log` (§6.9); только по спрогнозированным задачам | psycopg |
-| Feature Store (агрегаты) | Офлайн-агрегаты по таблицам/эндпоинтам/очередям, обновление батчами | Greenplum |
-| Serve store | `endpoint_status` (runtime, наполнение TBD §10), `strata_k`, `model_artifact` — serve-side чтение | Postgres |
+| Feature Store (агрегаты) | Офлайн-агрегаты по таблицам/эндпоинтам/очередям, пересчёт батчами | Postgres |
+| Serve store | `endpoint_status` (runtime, наполнение TBD §11), `strata_k`, `model_artifact` — serve-side чтение | Postgres |
+| Source (история) | Исходные данные Доставки; источник батча и as-of обучения; serve не читает | Greenplum |
 | Audit Log table | Append-only история инференсов, позже джойнится с фактом завершения для обучения и анализа | Postgres |
 | Airflow DAGs | `batch_features` (агрегаты — раз в сутки); `train_model` — однократно/по требованию | Airflow |
 | Model artifact | `model_artifact` (бинарь LightGBM, bytea) + `strata_k` (множители квантилей). Без версионирования в MVP. | Postgres |
@@ -300,7 +301,7 @@ remaining_eta = max(predicted_total − elapsed, min_floor)
 2. Resolver → Duet API `GET /tasks?table=...&active=true`: активные задачи + контекст (**без** статуса эндпоинта)
 3. Если активных задач нет → ответ с `not_found` (в `audit_log` **не пишем**)
 4. Для каждой задачи последовательно:
-   - Feature Builder: контекст из payload + агрегаты из Greenplum + `endpoint_status` из Postgres (healthy-импутация, если строки нет)
+   - Feature Builder: контекст из payload + агрегаты `fs_*_agg` и `endpoint_status` из Postgres (healthy-импутация, если строки нет)
    - Если `endpoint_status.status` ∈ {`fail`, `pause`} → задача в `not_found`, пропуск (в v1 таблица пуста → `ok` → не срабатывает)
    - Predictor.predict() → `{raw, p50, p90}`
    - Поправка остатка через `elapsed` для всех активных статусов (§3.4)
@@ -317,8 +318,8 @@ remaining_eta = max(predicted_total − elapsed, min_floor)
 ### 6.7 Деплой
 
 - Один контейнер, Uvicorn workers=1
-- Health/readiness endpoints проверяют доступность Duet API и Feature Store
-- Конфиг через env: `DUET_API_URL`, `FEATURE_STORE_DSN` (Greenplum, агрегаты), `SERVE_PG_DSN` (Postgres: `audit_log`, `endpoint_status`, `strata_k`, `model_artifact`)
+- Health/readiness endpoints проверяют доступность Duet API и Postgres (serve-зависимости)
+- Конфиг сервиса через env: `DUET_API_URL`, `SERVE_PG_DSN` (Postgres: `fs_*_agg`, `endpoint_status`, `strata_k`, `model_artifact`, `audit_log`). Greenplum-DSN нужен только офлайн-DAГам (Airflow), не сервису
 - Структурное JSON логирование
 
 ### 6.8 Внешние зависимости и деградация
@@ -326,9 +327,10 @@ remaining_eta = max(predicted_total − elapsed, min_floor)
 | Зависимость | Если недоступна |
 |---|---|
 | Duet API | `503` — критическая |
-| Feature Store (агрегаты) | Глобальные дефолты (медианы по типам задач), точность падает, сервис работает |
+| Postgres `fs_*_agg` (агрегаты) | Глобальные дефолты (медианы по типам задач), точность падает, сервис работает |
 | `endpoint_status` (пустой/недоступен) | healthy-импутация: `status=ok`, `error_rate=0`, скорость=baseline → прогноз нормального режима (сбоев «не видим»), fail/pause-отсев не срабатывает. В v1 таблица пустая (наполнение TBD, §11) — штатный режим старта |
-| Audit Log | Логируем ошибку, ответ клиенту не блокируется |
+| Postgres `audit_log` | Логируем ошибку, ответ клиенту не блокируется |
+| Greenplum | Только офлайн: батч/обучение не обновляются; на serve **не влияет** (агрегаты уже в Postgres, модель+strata_k в памяти) |
 
 ### 6.9 Audit-лог (Postgres)
 
@@ -432,25 +434,22 @@ CREATE INDEX ON audit_log (inference_ts);
 
 ### 8.1 Движки
 
-- **Greenplum** — исходные данные Доставки (`task`, `dump`, `endpoints`, `queues`, `task_status_history`) + офлайн-агрегаты Feature Store (`fs_*_agg`). Батч считается рядом с источником, без перегона данных.
-- **Postgres** — serve-side хранилище: `endpoint_status`, `strata_k`, `model_artifact`, `audit_log` (§6.9). При единичных RPS точечные чтения/запись в Postgres достаточны; отдельный ClickHouse избыточен, S3 не нужен.
+- **Greenplum** — только **исходные/исторические данные Доставки** (`task`, `dump`, `endpoints`, `queues`, `task_status_history`). Источник для офлайн-батча и as-of обучения. На serve-пути сервис в Greenplum **не ходит**.
+- **Postgres** — всё, что читается/пишется на serve: офлайн-агрегаты (`fs_*_agg`), `endpoint_status`, `strata_k`, `model_artifact`, `audit_log` (§6.9). Сервис на запросе работает только с Postgres (+ Duet API). Отдельный ClickHouse избыточен, S3 не нужен.
 
 ### 8.2 Состав хранилищ
 
-**Greenplum — офлайн-агрегаты** (читаются на serve как фичи, пересчёт раз в сутки):
-
-| Таблица (грейн) | Содержимое |
-|---|---|
-| `fs_table_agg` (`table_name`), `fs_endpoint_agg` (`endpoint_id`), `fs_queue_agg` (`queue_id`) | median/p90 duration, count, `historic_wait/exec_share` |
-
-**Postgres — serve-side:**
+**Postgres — всё для serve** (агрегаты пересчитываются батчем из Greenplum раз в сутки):
 
 | Таблица (грейн) | Содержимое | Наполнение |
 |---|---|---|
-| `endpoint_status` (`endpoint_id`) | операционный `status`, `recent_avg_duration_60m`, `error_rate_10m` | **не определено (§10)** |
+| `fs_table_agg` (`table_name`), `fs_endpoint_agg` (`endpoint_id`), `fs_queue_agg` (`queue_id`) | median/p90 duration, count, `historic_wait/exec_share` | раз в сутки (батч из Greenplum) |
+| `endpoint_status` (`endpoint_id`) | операционный `status`, `recent_avg_duration_60m`, `error_rate_10m` | **не определено (§11)** |
 | `strata_k` (`stratum_level`, `stratum_value`) | `k50`, `k90`, `n` | при `train_model` |
 | `model_artifact` | бинарь LightGBM (bytea) | при `train_model` |
 | `audit_log` | прогнозы (§6.9) | на каждый прогноз |
+
+**Greenplum** хранит только исходные данные Доставки — читаются офлайн-батчем и as-of обучением (§8.3), на serve не участвуют.
 
 Острые сигналы (`queue_depth`, `priority`) нигде не хранятся — приходят в payload Duet API на запрос (§6.6).
 
@@ -522,16 +521,16 @@ def lookup_k(endpoint_id, endpoint_type):
 
 | DAG | Что делает | Частота |
 |---|---|---|
-| `batch_features_daily` | пересчёт агрегатных таблиц | раз в сутки (ночью) |
-| `train_model` | as-of датасет → leakage-тест → обучение → гейт → публикация (§7.6) | однократно (v1), по требованию |
+| `batch_features_daily` | из Greenplum-источника считает агрегаты → пишет `fs_*_agg` в **Postgres** | раз в сутки (ночью) |
+| `train_model` | as-of датасет (из Greenplum) → leakage-тест → обучение → гейт → публикация в **Postgres** (§7.6) | однократно (v1), по требованию |
 
 Наполнение `endpoint_status` отдельным DAG-ом/процессом — не определено (§10).
 
 ### 8.5 Serve-time чтение
 
-- Сервис читает FS точечно по `(table_name, endpoint_id, queue_id)`; нет совпадения по ключу → иерархический fallback (§7.5).
+- Сервис читает агрегаты и `endpoint_status` из **Postgres** точечно по `(table_name, endpoint_id, queue_id)`; нет совпадения по ключу → иерархический fallback (§7.5). Greenplum на serve-пути не участвует.
 - Кэша в v1 нет: каждый запрос — полный прогноз (единичные RPS, латентность с запасом, §6.1).
-- При недоступности FS — глобальные дефолты, сервис работает (§6.8).
+- При недоступности Postgres-агрегатов — глобальные дефолты, сервис работает (§6.8).
 
 ---
 

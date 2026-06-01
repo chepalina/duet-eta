@@ -101,7 +101,7 @@ class CascadeModelPredictor(ETAPredictor): ...   # v2 (опционально)
 
 **e) Версионирование модели — отложено до v2**
 
-В MVP не версионируем модели: в S3 один файл `model.lgb`, откат — ручная замена на предыдущий артефакт. В audit log пишем `model_loaded_at` (timestamp загрузки модели сервисом) — минимальная идентификация без оверхеда. Когда потребуется A/B сравнение или формальный rollback — добавим `model_version` опциональным полем API; контракт расширяемый, ломать не придётся.
+В MVP не версионируем модели: в S3 артефакт `model.lgb` + sidecar `strata_k.parquet`, откат — ручная замена пары на предыдущую версию. В audit log пишем `model_loaded_at` (timestamp загрузки модели сервисом) — минимальная идентификация без оверхеда. Когда потребуется A/B сравнение или формальный rollback — добавим `model_version` опциональным полем API; контракт расширяемый, ломать не придётся.
 
 ### 3.3 Замечание про связь T_wait и T_exec
 
@@ -254,7 +254,7 @@ remaining_eta = max(predicted_total − elapsed, min_floor)
 
         Offline:
             Airflow ─ batch_features  ─▶ Feature Store
-                    └ train_model     ─▶ S3 (model.lgb + manifest.json)
+                    └ train_model     ─▶ S3 (model.lgb + strata_k.parquet)
 ```
 
 ### 6.3 Компоненты
@@ -270,7 +270,7 @@ remaining_eta = max(predicted_total − elapsed, min_floor)
 | Feature Store | Офлайн-агрегаты по таблицам/эндпоинтам/очередям + скользящие средние, обновление батчами | ClickHouse или Greenplum |
 | Audit Log table | Append-only история инференсов, позже джойнится с фактом завершения для обучения и анализа | ClickHouse |
 | Airflow DAGs | `batch_features` (раз в N часов) и `train_model` (раз в неделю) | Airflow |
-| Model artifact | Один файл `model.lgb` в S3. Без версионирования и manifest в MVP. | S3 |
+| Model artifact | `model.lgb` + sidecar `strata_k.parquet` (множители квантилей) в S3. Без версионирования в MVP. | S3 |
 
 ### 6.4 Что НЕ берём в MVP (специально под низкие RPS и быстрый старт)
 
@@ -331,9 +331,14 @@ remaining_eta = max(predicted_total − elapsed, min_floor)
 
 ### 7.2 Алгоритм и квантили
 
-- Одна модель `LightGBM`, `objective=l2` на log-таргете. Для логнормальных длительностей минимум L2 в лог-пространстве даёт оценку, близкую к медиане, поэтому `eta_seconds` = `expm1(pred)` = `p50` бесплатно.
-- `p90 = eta_seconds × k`, где `k` — эмпирический 90-й перцентиль отношения `actual/pred`, посчитанный по страте `endpoint_id → endpoint_type → global` (иерархический fallback). `k ≥ 1` по построению → quantile crossing невозможен.
-- Категориальные фичи (`task_type`, `task_sub_type`, `endpoint_type`, ...) — через native categorical LightGBM, без ручного энкодинга.
+- Одна модель `LightGBM`, `objective=l2` на log-таргете. `raw = expm1(pred)` — сырой точечный прогноз (условное среднее в лог-пространстве).
+- **Калибровка квантилей через эмпирические множители.** Не полагаемся на логнормальность распределения — оба квантиля калибруются множителями отношения `actual/raw`:
+  - `p50 = raw × k50`, где `k50` = медиана `actual/raw` по страте;
+  - `p90 = raw × k90`, где `k90` = 90-й перцентиль `actual/raw` по страте;
+  - `eta_seconds = p50`. По построению `k90 ≥ k50` → quantile crossing невозможен.
+- **Оценка множителей — out-of-sample.** `k50/k90` считаются по out-of-fold / holdout предсказаниям, **не по train** (иначе интервалы узкие и p90-coverage на проде просядет).
+- **Страта и порог.** Иерархия страт: `endpoint_id → endpoint_type → global`. Множитель уровня берётся только при `n ≥ 50` наблюдений в страте, иначе поднимаемся на уровень выше.
+- **Категориальные фичи.** Только низкокардинальные (`task_type`, `task_sub_type`, `endpoint_type`, `dump_type`) — через native categorical LightGBM. `endpoint_id` и `table_name` сырыми категориями **не** подаются (overfit на редких + ломаются на новых) — они входят только через агрегаты (§4.4). Unseen-категория на инференсе трактуется LightGBM как missing.
 - `eta_breakdown.wait/exec` остаётся эвристикой через `historic_wait_share` (§3.2d) — модель единая, breakdown не требует отдельной модели.
 
 ### 7.3 Point-in-time correctness (обязательно)
@@ -347,18 +352,19 @@ remaining_eta = max(predicted_total − elapsed, min_floor)
 
 - **Time-based split**: train — старый период, holdout — последние 3–4 недели. Без random shuffle (иначе утечка по времени).
 - Метрики: точечная — `MedAPE` + `MAE` (сек); интервал — **coverage p90** (доля `actual ≤ p90`, цель ≈90%) + pinball loss.
-- **Baseline для побития**: наивный прогноз = историческая медиана по `(endpoint_id, task_sub_type)`. Модель уходит в прод только если бьёт baseline на holdout.
+- **Baseline для побития**: наивный прогноз = историческая медиана по `(endpoint_id, task_sub_type)`. Модель уходит в прод только если улучшает MedAPE над baseline **на ≥10% относительных** на holdout (порог — параметр, уточняется по первым данным).
 
 ### 7.5 Cold start
 
-- Отдельной модели нет. Работает иерархический fallback фичей: нет истории по таблице → `by_endpoint + sub_type` → `by_type` → глобальная медиана. Та же иерархия для множителя `k`.
+- Отдельной модели нет. Работает иерархический fallback фичей: нет истории по таблице → `by_endpoint + sub_type` → `by_type` → глобальная медиана. Та же иерархия для множителей `k50/k90`.
 - Совсем новая таблица без истории → опора на статику (`dump_size`, тип задачи) + агрегаты эндпоинта. Опциональный флаг `low_history` в `factors` ответа.
 
 ### 7.6 Пайплайн обучения и переобучение
 
 - Airflow DAG `train_model` раз в неделю.
 - Полный retrain на скользящем окне **последние 6 месяцев** `done`-истории. Инкрементального/онлайн-обучения в MVP нет.
-- Артефакт в S3: `model.lgb` + рядом таблица страт с множителями `k` (p90). Без версионирования (§3.2e); в audit log пишем `model_loaded_at`.
+- **Автоматический гейт публикации.** DAG сам гоняет валидацию (§7.4) и публикует артефакт, только если пройден порог над baseline. Иначе — не публикует, оставляет прошлую модель в S3 и шлёт алерт. Бракованный артефакт в прод не уезжает.
+- Артефакт в S3: `model.lgb` + sidecar `strata_k.parquet` (множители `k50/k90` по стратам). Без версионирования (§3.2e); в audit log пишем `model_loaded_at`.
 
 ---
 

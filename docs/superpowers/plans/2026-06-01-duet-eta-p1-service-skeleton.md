@@ -583,7 +583,7 @@ git commit -m "feat(p1): Duet API client with DuetUnavailable on transport error
 - Create: `duet_eta/service.py`
 - Test: `tests/conftest.py`, `tests/test_service.py`
 
-- [ ] **Step 1: Write shared fixtures**
+- [x] **Step 1: Write shared fixtures**
 
 `tests/conftest.py`:
 ```python
@@ -620,7 +620,7 @@ def running_task():
     )
 ```
 
-- [ ] **Step 2: Write the failing test**
+- [x] **Step 2: Write the failing test**
 
 `tests/test_service.py`:
 ```python
@@ -668,12 +668,12 @@ def test_empty_raises_table_not_found(fixed_now):
         svc.predict(EtaRequest(table_name="schema.users"))
 ```
 
-- [ ] **Step 3: Run test to verify it fails**
+- [x] **Step 3: Run test to verify it fails**
 
 Run: `poetry run pytest tests/test_service.py -v`
 Expected: FAIL with `ModuleNotFoundError: duet_eta.service`
 
-- [ ] **Step 4: Write minimal implementation**
+- [x] **Step 4: Write minimal implementation**
 
 `duet_eta/service.py`:
 ```python
@@ -746,7 +746,7 @@ class EtaService:
         )
 ```
 
-- [ ] **Step 5: Run test to verify it passes & commit**
+- [x] **Step 5: Run test to verify it passes & commit**
 
 Run: `poetry run pytest tests/test_service.py -v`
 Expected: PASS (3 tests)

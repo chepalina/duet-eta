@@ -6,7 +6,7 @@
 
 **Architecture:** FastAPI request → Resolver (Duet API client) → per-task FeatureBuilder (payload-only in P1) → StubPredictor (`ETAPredictor` protocol) → elapsed-correction + heuristic breakdown → `predictions[]`/`not_found[]` response. Empty result → `404`; Duet API down → `503`. The `ETAPredictor` protocol is the seam where P2 swaps the stub for the real LightGBM predictor (spec §3.2a).
 
-**Tech Stack:** Python 3.12, Poetry, FastAPI, Pydantic v2, httpx, pytest, ruff.
+**Tech Stack:** Python 3.11, Poetry, FastAPI, Pydantic v2, httpx, pytest, ruff.
 
 **Spec:** `docs/superpowers/specs/2026-06-01-duet-eta-design.md` (§2.3 scenarios, §3.4 elapsed, §5 API, §6.5 flow). P1 covers build-order steps 1–3 (§10.5), payload-only.
 
@@ -58,7 +58,7 @@ authors = ["Data Platform"]
 packages = [{ include = "duet_eta" }]
 
 [tool.poetry.dependencies]
-python = "^3.12"
+python = "^3.11"
 fastapi = "^0.115"
 pydantic = "^2.9"
 pydantic-settings = "^2.5"
@@ -70,7 +70,7 @@ ruff = "^0.6"
 
 [tool.ruff]
 line-length = 100
-target-version = "py312"
+target-version = "py311"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -172,7 +172,7 @@ git commit -m "feat(p1): env-driven settings"
 - Create: `duet_eta/models.py`
 - Test: `tests/test_models.py`
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 `tests/test_models.py`:
 ```python
@@ -210,12 +210,12 @@ def test_prediction_shape():
     assert p.confidence["p90"] == 900
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `poetry run pytest tests/test_models.py -v`
 Expected: FAIL with `ModuleNotFoundError: duet_eta.models`
 
-- [ ] **Step 3: Write minimal implementation**
+- [x] **Step 3: Write minimal implementation**
 
 `duet_eta/models.py`:
 ```python
@@ -290,12 +290,12 @@ class EtaResponse(BaseModel):
     not_found: list[NotFoundItem]
 ```
 
-- [ ] **Step 4: Run test to verify it passes**
+- [x] **Step 4: Run test to verify it passes**
 
 Run: `poetry run pytest tests/test_models.py -v`
 Expected: PASS
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add duet_eta/models.py tests/test_models.py

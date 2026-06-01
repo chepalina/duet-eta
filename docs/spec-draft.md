@@ -250,17 +250,20 @@ remaining_eta = max(predicted_total − elapsed, min_floor)
 ```
         Клиент ─POST /v1/eta─▶  DUET ETA Service (FastAPI, single instance)
                                       │
-                                      ├─▶ Duet API (резолв таблицы → активные задачи)
+                                      ├─▶ Duet API (резолв таблицы → активные задачи; отсев fail/pause)
                                       │
-                                      ├─▶ Feature Store (Greenplum, офлайн-агрегаты)
+                                      ├─▶ Feature Store / Greenplum:
+                                      │       • офлайн-агрегаты (fs_*_agg, fs_strata_k)
+                                      │       • endpoint_status (наполнение TBD, §10)
                                       │
-                                      ├─▶ Predictor (LightGBM из S3)
+                                      ├─▶ Predictor (LightGBM + strata_k из S3)
                                       │
                                       └─▶ Audit Log (ClickHouse, синхронный INSERT)
 
         Offline:
-            Airflow ─ batch_features  ─▶ Feature Store
-                    └ train_model     ─▶ S3 (model.lgb + strata_k.parquet)   # v1: однократно
+            Airflow ─ batch_features_daily ─▶ Feature Store (агрегаты)
+                    └ train_model          ─▶ S3 (model.lgb + strata_k.parquet)   # v1: однократно
+            endpoint_status ◀─ наполнение real-time-статусом — НЕ ОПРЕДЕЛЕНО (§10)
 ```
 
 ### 6.3 Компоненты
@@ -271,7 +274,7 @@ remaining_eta = max(predicted_total − elapsed, min_floor)
 | Resolver | Дёргает Duet API по `table_name [+ endpoint_id]`, получает активные задачи с контекстом | httpx |
 | Feature Builder | Собирает FeatureVector из payload Duet API + офлайн-агрегатов Feature Store | Python |
 | In-process cache | TTL 30s LRU, снимает дубли при пиках | `cachetools.TTLCache` |
-| Predictor | `ETAPredictor` интерфейс. v1: SingleModelPredictor (LightGBM L2 на log-таргете, p90 через эмпирические интервалы) | LightGBM |
+| Predictor | `ETAPredictor` интерфейс. v1: SingleModelPredictor (LightGBM L2 на log-таргете; p50/p90 через эмпирические множители `k50/k90`) | LightGBM |
 | Audit Log writer | Синхронный INSERT в ClickHouse: `{ts, request, features, prediction, model_loaded_at, task_id}` | clickhouse-driver |
 | Feature Store | Офлайн-агрегаты по таблицам/эндпоинтам/очередям + таблица `endpoint_status` (наполнение TBD, §10), обновление батчами | Greenplum |
 | Audit Log table | Append-only история инференсов, позже джойнится с фактом завершения для обучения и анализа | ClickHouse |
@@ -282,8 +285,8 @@ remaining_eta = max(predicted_total − elapsed, min_floor)
 
 - Redis cache → in-process dict с TTL
 - Kafka producer для аудита → синхронный INSERT в ClickHouse
-- Stream Updater через Kafka → runtime-фичи приходят в payload Duet API или считаются батчем
-- Runtime State Store как отдельный компонент → не нужен
+- Stream Updater через Kafka → острые сигналы приходят в payload Duet API; состояние эндпоинта — из `endpoint_status` (§8.2)
+- Runtime State Store как отдельный сервис → не нужен; runtime-состояние эндпоинта вынесено в таблицу `endpoint_status` (§8.2) в Greenplum. Наполнение real-time-статусом — открытый вопрос (§10)
 - Async параллелизм по задачам → последовательная обработка
 - MLflow Model Registry → один файл `model.lgb` в S3
 - Версионирование моделей → один артефакт, откат через ручную замену файла. В audit log пишем `model_loaded_at` для базовой идентификации.
@@ -298,7 +301,7 @@ remaining_eta = max(predicted_total − elapsed, min_floor)
 5. Для каждой задачи последовательно:
    - Feature Builder: payload + чтение агрегатов из Feature Store
    - Predictor.predict() → `{T_total, p50, p90}`
-   - Поправка для `running` через `elapsed`
+   - Поправка остатка через `elapsed` для всех активных статусов (§3.4)
    - Эвристический breakdown через `historic_wait_share`
 6. Агрегация для `super_task`
 7. INSERT в Audit Log
@@ -321,7 +324,8 @@ remaining_eta = max(predicted_total − elapsed, min_floor)
 | Зависимость | Если недоступна |
 |---|---|
 | Duet API | `503` — критическая |
-| Feature Store | Глобальные дефолты (медианы по типам задач), точность падает, сервис работает |
+| Feature Store (агрегаты) | Глобальные дефолты (медианы по типам задач), точность падает, сервис работает |
+| `endpoint_status` (пустой/недоступен) | runtime-фичи эндпоинта = null; модель работает на статике + агрегатах. В v1 таблица пустая (наполнение TBD, §10) — штатный режим старта |
 | Audit Log | Логируем ошибку, ответ клиенту не блокируется |
 
 ---

@@ -310,7 +310,7 @@ git commit -m "feat(p1): pydantic domain models"
 - Create: `duet_eta/predictor.py`
 - Test: `tests/test_predictor.py`
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 `tests/test_predictor.py`:
 ```python
@@ -333,12 +333,12 @@ def test_stub_returns_fixed_total():
     assert out.p90 == 1200.0  # 2x for a conservative stub upper bound
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `poetry run pytest tests/test_predictor.py -v`
 Expected: FAIL with `ModuleNotFoundError: duet_eta.predictor`
 
-- [ ] **Step 3: Write minimal implementation**
+- [x] **Step 3: Write minimal implementation**
 
 `duet_eta/predictor.py`:
 ```python
@@ -361,12 +361,12 @@ class StubPredictor:
         return PredictorOutput(raw=self._eta, p50=self._eta, p90=self._eta * 2.0)
 ```
 
-- [ ] **Step 4: Run test to verify it passes**
+- [x] **Step 4: Run test to verify it passes**
 
 Run: `poetry run pytest tests/test_predictor.py -v`
 Expected: PASS
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add duet_eta/predictor.py tests/test_predictor.py

@@ -764,7 +764,7 @@ git commit -m "feat(p1): EtaService orchestration (elapsed correction, min_floor
 - Create: `duet_eta/app.py`
 - Test: `tests/test_app.py`
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 `tests/test_app.py`:
 ```python
@@ -805,12 +805,12 @@ def test_eta_503_when_duet_down():
     assert resp.status_code == 503
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `poetry run pytest tests/test_app.py -v`
 Expected: FAIL with `ModuleNotFoundError: duet_eta.app`
 
-- [ ] **Step 3: Write minimal implementation**
+- [x] **Step 3: Write minimal implementation**
 
 `duet_eta/app.py`:
 ```python
@@ -857,12 +857,12 @@ def build_app(duet: DuetClient | None = None, settings: Settings | None = None) 
 app = build_app()
 ```
 
-- [ ] **Step 4: Run test to verify it passes**
+- [x] **Step 4: Run test to verify it passes**
 
 Run: `poetry run pytest tests/test_app.py -v`
 Expected: PASS (4 tests)
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add duet_eta/app.py tests/test_app.py

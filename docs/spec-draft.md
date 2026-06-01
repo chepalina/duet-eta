@@ -1,6 +1,6 @@
 # DUET ETA — черновик спецификации
 
-> **Статус:** Черновик. Согласованы: контекст, API-контракт (секция 1 дизайна), архитектура (секция 2 дизайна), черновой набор фичей. В работе — секция 3 «Модели и обучение». Осталось: секции 3–6 (см. §7). Финальная спека будет записана в `docs/superpowers/specs/` после прохождения всех секций и согласования.
+> **Статус:** Черновик. Согласованы: контекст, API-контракт (секция 1 дизайна), архитектура (секция 2 дизайна), черновой набор фичей, модели и обучение (секция 3 дизайна, §7). Осталось: секции 4–6 (см. §8). Финальная спека будет записана в `docs/superpowers/specs/` после прохождения всех секций и согласования.
 
 **Дата:** 2026-05-13
 **Автор:** EM Data Platform
@@ -61,8 +61,9 @@ ETA реагирует на текущее состояние системы:
 
 Одна end-to-end модель предсказывает полное время доставки. Runtime-сигналы (сбои, нагрузка, скользящие средние) — обычные фичи на входе.
 
-**Целевая переменная** (из `task_status_history`):
-- `T_total` = `done_dttm − new_dttm` (полное время от постановки до завершения)
+**Целевая переменная:**
+- `T_total` = `status_changed_dttm` (при `status=done`) `− created_dttm` — полное время от создания задачи до завершения.
+- Точный источник — `task_status_history`: `changed_dttm` финального статуса `done` `− created_dttm` (на случай нескольких смен статуса в модели `task`).
 
 **Обоснование выбора:**
 - Простой пайплайн, быстрый запуск MVP
@@ -109,7 +110,7 @@ class CascadeModelPredictor(ETAPredictor): ...   # v2 (опционально)
 ### 3.4 Сценарий `running` (поверх ML)
 
 ```
-elapsed = now() - running_dttm
+elapsed = now() - created_dttm          # predicted_total отсчитывается от created_dttm
 predicted_total = model.predict(features)
 remaining_eta = max(predicted_total − elapsed, min_floor)
 ```
@@ -264,7 +265,7 @@ remaining_eta = max(predicted_total − elapsed, min_floor)
 | Resolver | Дёргает Duet API по `table_name [+ endpoint_id]`, получает активные задачи с контекстом | httpx |
 | Feature Builder | Собирает FeatureVector из payload Duet API + офлайн-агрегатов Feature Store | Python |
 | In-process cache | TTL 30s LRU, снимает дубли при пиках | `cachetools.TTLCache` |
-| Predictor | `ETAPredictor` интерфейс. v1: SingleModelPredictor (LightGBM с quantile loss) | LightGBM |
+| Predictor | `ETAPredictor` интерфейс. v1: SingleModelPredictor (LightGBM L2 на log-таргете, p90 через эмпирические интервалы) | LightGBM |
 | Audit Log writer | Синхронный INSERT в ClickHouse: `{ts, request, features, prediction, model_loaded_at, task_id}` | clickhouse-driver |
 | Feature Store | Офлайн-агрегаты по таблицам/эндпоинтам/очередям + скользящие средние, обновление батчами | ClickHouse или Greenplum |
 | Audit Log table | Append-only история инференсов, позже джойнится с фактом завершения для обучения и анализа | ClickHouse |
@@ -320,20 +321,60 @@ remaining_eta = max(predicted_total − elapsed, min_floor)
 
 ---
 
-## 7. TODO — оставшиеся секции дизайна
+## 7. Модели и обучение (секция 3 дизайна — согласована)
+
+### 7.1 Таргет
+
+- `y = log1p(T_total)`, где `T_total = status_changed_dttm` (при `status=done`) `− created_dttm` (сек). Лог гасит правый хвост распределения длительностей.
+- Train только на `status=done`. Ретраи → берётся финальная успешная попытка. fail/cancel исключены из обучения.
+- На инференсе `expm1(pred)` возвращает время в секундах.
+
+### 7.2 Алгоритм и квантили
+
+- Одна модель `LightGBM`, `objective=l2` на log-таргете. Для логнормальных длительностей минимум L2 в лог-пространстве даёт оценку, близкую к медиане, поэтому `eta_seconds` = `expm1(pred)` = `p50` бесплатно.
+- `p90 = eta_seconds × k`, где `k` — эмпирический 90-й перцентиль отношения `actual/pred`, посчитанный по страте `endpoint_id → endpoint_type → global` (иерархический fallback). `k ≥ 1` по построению → quantile crossing невозможен.
+- Категориальные фичи (`task_type`, `task_sub_type`, `endpoint_type`, ...) — через native categorical LightGBM, без ручного энкодинга.
+- `eta_breakdown.wait/exec` остаётся эвристикой через `historic_wait_share` (§3.2d) — модель единая, breakdown не требует отдельной модели.
+
+### 7.3 Point-in-time correctness (обязательно)
+
+- Каждая фича обучающей строки берётся **на момент `created_dttm`** этой задачи.
+- Агрегаты (`avg_duration_by_*`, скользящие средние) считаются только по задачам, завершённым **строго до** `created_dttm` → нет утечки будущего.
+- Runtime-снимок (`endpoint.status`, `queue_depth`, `error_rate`) — as-of `created_dttm`.
+- Тренировочный датасет строится джойном «задача × состояние-as-of-`created_dttm`».
+
+### 7.4 Валидация
+
+- **Time-based split**: train — старый период, holdout — последние 3–4 недели. Без random shuffle (иначе утечка по времени).
+- Метрики: точечная — `MedAPE` + `MAE` (сек); интервал — **coverage p90** (доля `actual ≤ p90`, цель ≈90%) + pinball loss.
+- **Baseline для побития**: наивный прогноз = историческая медиана по `(endpoint_id, task_sub_type)`. Модель уходит в прод только если бьёт baseline на holdout.
+
+### 7.5 Cold start
+
+- Отдельной модели нет. Работает иерархический fallback фичей: нет истории по таблице → `by_endpoint + sub_type` → `by_type` → глобальная медиана. Та же иерархия для множителя `k`.
+- Совсем новая таблица без истории → опора на статику (`dump_size`, тип задачи) + агрегаты эндпоинта. Опциональный флаг `low_history` в `factors` ответа.
+
+### 7.6 Пайплайн обучения и переобучение
+
+- Airflow DAG `train_model` раз в неделю.
+- Полный retrain на скользящем окне **последние 6 месяцев** `done`-истории. Инкрементального/онлайн-обучения в MVP нет.
+- Артефакт в S3: `model.lgb` + рядом таблица страт с множителями `k` (p90). Без версионирования (§3.2e); в audit log пишем `model_loaded_at`.
+
+---
+
+## 8. TODO — оставшиеся секции дизайна
 
 - [x] **Секция 1 — API контракт.** Согласована.
 - [x] **Секция 2 — Архитектура.** Согласована.
-- [ ] **Секция 3 — Модели и обучение.** Алгоритм (LightGBM с quantile loss), пайплайн обучения, point-in-time correctness, валидация, cold start.
+- [x] **Секция 3 — Модели и обучение.** Согласована (см. §7).
 - [ ] **Секция 4 — Хранилище и батч-вычисление фичей.** Схема таблиц Feature Store, DAGи Airflow, частота обновления.
 - [ ] **Секция 5 — Обработка ошибок, fallback, observability.** Метрики качества прогноза, мониторинг дрифта, алерты.
 - [ ] **Секция 6 — MVP scope и план релизов.** Что в v1, что в v2.
 
 ---
 
-## 8. Открытые вопросы
+## 9. Открытые вопросы
 
-- LightGBM vs CatBoost — финализировать в секции 3 (текущий план: LightGBM с quantile loss)
 - ClickHouse vs Greenplum для Feature Store — финализировать в секции 4 (зависит от того, что уже есть в инфре команды)
-- Частота переобучения моделей — секция 3
-- Что делать с очень редкими таблицами (cold start) — секция 3
+
+_Закрыто в секции 3:_ алгоритм (LightGBM, L2 на log-таргете), квантили (point + эмпирический p90), частота переобучения (раз в неделю, окно 6 мес), cold start (иерархический fallback фичей)._

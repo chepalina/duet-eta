@@ -478,7 +478,7 @@ git commit -m "feat(p1): payload-only FeatureBuilder with time features"
 - Create: `duet_eta/duet_client.py`
 - Test: `tests/test_duet_client.py`
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 `tests/test_duet_client.py`:
 ```python
@@ -518,12 +518,12 @@ def test_raises_duet_unavailable_on_transport_error():
         client.get_active_tasks("schema.users", None)
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `poetry run pytest tests/test_duet_client.py -v`
 Expected: FAIL with `ModuleNotFoundError: duet_eta.duet_client`
 
-- [ ] **Step 3: Write minimal implementation**
+- [x] **Step 3: Write minimal implementation**
 
 `duet_eta/duet_client.py`:
 ```python
@@ -563,12 +563,12 @@ class HttpDuetClient:
         return [TaskContext.model_validate(row) for row in resp.json()]
 ```
 
-- [ ] **Step 4: Run test to verify it passes**
+- [x] **Step 4: Run test to verify it passes**
 
 Run: `poetry run pytest tests/test_duet_client.py -v`
 Expected: PASS (both tests)
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add duet_eta/duet_client.py tests/test_duet_client.py

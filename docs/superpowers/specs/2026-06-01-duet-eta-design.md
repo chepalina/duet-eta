@@ -35,10 +35,10 @@
 Поддерживаются:
 - **Задача в очереди** (`status in {new, ready}`) — основной сценарий. Полное `T_total = T_wait + T_exec`, остаток считается через §3.4.
 - **Задача выполняется** (`status = running`) — остаток через §3.4 с поправкой на прошедшее время.
-- **Цепочки задач** (`super_task_id`) — агрегация ETA по звеньям через `task_x_task`.
+- **Цепочки задач** (`super_task_id`) — в v1 возвращаем per-task ETA по каждому звену (`super_task_id` в ответе informational). Chain-level агрегат (sum/max) в ответе **не отдаётся** — отложено в v2 (§3.5, §10.4).
 
 НЕ поддерживается на v1:
-- What-if запросы (нет активной задачи в Duet API (сервис «Доставка данных»)) — возвращаем `not_found`, не предсказываем.
+- What-if запросы (нет активной задачи) — возвращаем `404`, не предсказываем (в v1 «таблицы нет» и «задач нет» не разделяем, §5.5).
 - Задачи на эндпоинтах в `fail`/`pause` (статус из таблицы `endpoint_status`, §8.2, **не из Duet API**) — вне скоупа, отдаём в `not_found` (§2.4).
 
 ### 2.4 Динамика прогноза
@@ -122,9 +122,9 @@ remaining_eta = max(predicted_total − elapsed, min_floor)
 - `min_floor` — нижняя отсечка (по умолчанию 30 сек): защищает от нулевого/отрицательного остатка, когда задача идёт дольше прогноза.
 - `predicted_total` пересчитывается на каждом запросе по свежему снимку состояния (§7.3) → при сбое остаток растёт, при разгрузке падает.
 
-### 3.5 Сценарий `super_task` (поверх ML)
+### 3.5 Сценарий `super_task` (агрегат — v2, в v1 не отдаётся)
 
-Агрегатор поверх per-task прогнозов:
+В v1 chain-level ETA в ответе **не возвращается** — клиент получает per-task прогнозы по каждому звену. Агрегатор (v2) поверх per-task прогнозов:
 - Последовательные звенья → `sum(eta_i)`
 - Параллельные звенья → `max(eta_i)` на уровне
 - Тип связи берётся из `task_x_task.link_type`
@@ -224,7 +224,7 @@ remaining_eta = max(predicted_total − elapsed, min_floor)
 - `eta_breakdown` — клиент видит, где время: ожидание vs выполнение
 - `confidence: {p50, p90}` — квантильный прогноз
 - `factors` — объяснение, почему ETA такой; критично при срабатывании runtime-коррекций
-- `not_found` — таблицы/эндпоинты без активных задач, **а также задачи на эндпоинтах в `fail`/`pause`** (вне скоупа прогноза, §2.4; в v1 этот отсев дремлет — `endpoint_status` пуст, §10.2)
+- `not_found[]` — задачи/эндпоинты, **исключённые из прогноза в рамках успешного ответа** (`fail`/`pause`, §2.4). В v1 практически всегда пуст (отсев дремлет, §10.2). Полностью пустой результат — это `404`, не `200` (§5.5).
 - `eta_breakdown.wait` / `eta_breakdown.exec` в v1 рассчитываются эвристически из исторической доли; в v2+ — точно, контракт не меняется
 - В MVP версия модели в ответе не возвращается. Когда потребуется — добавим опциональное поле `model_version` без breaking change.
 
@@ -232,8 +232,8 @@ remaining_eta = max(predicted_total − elapsed, min_floor)
 
 | Код | Когда |
 |---|---|
-| `200` | Успех (включая пустой `predictions` + заполненный `not_found`) |
-| `404` | Таблица не существует в Delivery |
+| `200` | Есть ≥1 прогноз (опц. `not_found[]` для частично исключённых; в v1 пуст) |
+| `404` | Нет результата: таблица не найдена в Delivery **или** активных задач нет — в v1 не разделяем |
 | `503` | Duet API недоступен. Не возвращаем «придуманный» прогноз. |
 
 ---
@@ -299,16 +299,15 @@ remaining_eta = max(predicted_total − elapsed, min_floor)
 
 1. HTTP API принимает `POST /v1/eta`
 2. Resolver → Duet API `GET /tasks?table=...&active=true`: активные задачи + контекст (**без** статуса эндпоинта)
-3. Если активных задач нет → ответ с `not_found` (в `audit_log` **не пишем**)
+3. Если активных задач нет → `404` (в `audit_log` **не пишем**)
 4. Для каждой задачи последовательно:
    - Feature Builder: контекст из payload + агрегаты `fs_*_agg` и `endpoint_status` из Postgres (healthy-импутация, если строки нет)
-   - Если `endpoint_status.status` ∈ {`fail`, `pause`} → задача в `not_found`, пропуск (в v1 таблица пуста → `ok` → не срабатывает)
+   - Если `endpoint_status.status` ∈ {`fail`, `pause`} → задача в `not_found[]`, пропуск (в v1 таблица пуста → `ok` → не срабатывает)
    - Predictor.predict() → `{raw, p50, p90}`
    - Поправка остатка через `elapsed` для всех активных статусов (§3.4)
    - Эвристический breakdown через `historic_wait_share`
-5. Агрегация для `super_task`
-6. INSERT в `audit_log` (Postgres) — по строке на каждую спрогнозированную задачу (§6.9)
-7. Ответ клиенту
+5. INSERT в `audit_log` (Postgres) — по строке на каждую спрогнозированную задачу (§6.9)
+6. Ответ клиенту
 
 ### 6.6 Runtime-фичи (упрощение под низкие RPS)
 
@@ -340,7 +339,7 @@ remaining_eta = max(predicted_total − elapsed, min_floor)
 
 **Политика записи:**
 - Строка пишется **по факту прогноза**. Кэша в v1 нет → строка на каждый разрешённый в задачу запрос.
-- `not_found` / `503` (прогноза нет) — **не пишем** (для ops такие случаи идут в access-лог, §6.7).
+- `404` / `503` (прогноза нет) — **не пишем** (для ops такие случаи идут в access-лог, §6.7).
 - Поллинг → по строке на тик; для метрик качества дедуп до одной строки на задачу в аналитическом запросе.
 - Факт (`actual_total`) в строку не пишется — берётся join'ом `task_id → task_status_history` после завершения задачи.
 
@@ -568,7 +567,7 @@ CREATE TABLE model_quality_metrics (
 ### 9.3 Operational-метрики (Grafana / Prometheus)
 
 Не в Postgres — Prometheus-скрейп FastAPI + Grafana:
-- RPS, латентность p50/p99, доля ошибок (5xx), доля `not_found`, **доля запросов с пустым `endpoint_status`** (runtime-фичи недоступны — дыра v1, §12).
+- RPS, латентность p50/p99, доля ошибок (5xx), доля `404` (нет результата), **доля запросов с пустым `endpoint_status`** (runtime-фичи недоступны — дыра v1, §12).
 - Health/readiness: Duet API, Greenplum, Postgres.
 
 ### 9.4 Обработка ошибок и fallback
@@ -613,11 +612,11 @@ CREATE TABLE model_quality_metrics (
 
 ### 10.3 v1 — НЕ в скоупе (явно)
 
-runtime-реактивность по эндпоинту (до наполнения `endpoint_status`) · fail/pause-отсев (дремлет до наполнения) · дрейф-мониторинг · алерты · авто-переобучение · вариант B · каскадная/queueing модель · версионирование модели · честный breakdown · UI.
+runtime-реактивность по эндпоинту (до наполнения `endpoint_status`) · fail/pause-отсев (дремлет до наполнения) · агрегат `super_task` в ответе · дрейф-мониторинг · алерты · авто-переобучение · вариант B · каскадная/queueing модель · версионирование модели · честный breakdown · UI.
 
 ### 10.4 v2 — backlog
 
-наполнение `endpoint_status` → runtime-реактивность + fail/pause · drift monitoring + alerts + auto-retrain · вариант B + материализация истории фичей + регулярный retrain · декомпозиция wait/exec, queueing · версионирование + `model_version` в API + canary.
+наполнение `endpoint_status` → runtime-реактивность + fail/pause · агрегация `super_task` (chain-level ETA в ответе) · drift monitoring + alerts + auto-retrain · вариант B + материализация истории фичей + регулярный retrain · декомпозиция wait/exec, queueing · версионирование + `model_version` в API + canary.
 
 ### 10.5 Порядок сборки v1
 
@@ -627,10 +626,9 @@ runtime-реактивность по эндпоинту (до наполнен�
 4. Offline: `batch_features_daily` (Greenplum→Postgres) + as-of training-запрос + **leakage-тест**
 5. `train_model` однократно: LGB + `strata_k` + гейт vs baseline → Postgres
 6. Predictor (загрузка `model_artifact`+`strata_k`, predict, elapsed-коррекция, breakdown) — замена заглушки
-7. super_task агрегация (sum/max по `task_x_task`)
-8. Запись `audit_log` (Postgres)
-9. `metrics_daily` (качество) + дашборд
-10. Деплой (контейнер, env `DUET_API_URL`+`SERVE_PG_DSN`, readiness)
+7. Запись `audit_log` (Postgres)
+8. `metrics_daily` (качество) + дашборд
+9. Деплой (контейнер, env `DUET_API_URL`+`SERVE_PG_DSN`, readiness)
 
 ### 10.6 DoD v1
 

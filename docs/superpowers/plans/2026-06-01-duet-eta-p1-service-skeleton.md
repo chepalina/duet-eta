@@ -36,7 +36,7 @@
 - Create: `tests/__init__.py`
 - Create: `tests/test_smoke.py`
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 `tests/test_smoke.py`:
 ```python
@@ -47,7 +47,7 @@ def test_package_imports():
     assert duet_eta.__version__ == "0.1.0"
 ```
 
-- [ ] **Step 2: Create `pyproject.toml`**
+- [x] **Step 2: Create `pyproject.toml`**
 
 ```toml
 [tool.poetry]
@@ -80,7 +80,7 @@ requires = ["poetry-core"]
 build-backend = "poetry.core.masonry.api"
 ```
 
-- [ ] **Step 3: Create package files**
+- [x] **Step 3: Create package files**
 
 `duet_eta/__init__.py`:
 ```python
@@ -89,12 +89,12 @@ __version__ = "0.1.0"
 
 `tests/__init__.py`: empty file.
 
-- [ ] **Step 4: Install and run the test**
+- [x] **Step 4: Install and run the test**
 
 Run: `poetry install && poetry run pytest tests/test_smoke.py -v`
 Expected: PASS (`test_package_imports`)
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add pyproject.toml poetry.lock duet_eta/__init__.py tests/__init__.py tests/test_smoke.py

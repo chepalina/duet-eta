@@ -876,23 +876,23 @@ git commit -m "feat(p1): FastAPI app — /v1/eta (200/404/503), health/ready"
 **Files:**
 - Modify: none (verification task)
 
-- [ ] **Step 1: Run ruff**
+- [x] **Step 1: Run ruff**
 
 Run: `poetry run ruff check duet_eta tests`
 Expected: no errors. Fix any reported issues, then re-run until clean.
 
-- [ ] **Step 2: Run the full test suite**
+- [x] **Step 2: Run the full test suite**
 
 Run: `poetry run pytest -v`
 Expected: ALL pass (smoke, config, models, predictor, features, duet_client, service, app)
 
-- [ ] **Step 3: Manual smoke run**
+- [x] **Step 3: Manual smoke run**
 
 Run (terminal 1): `DUET_API_URL=http://localhost:9999 poetry run uvicorn duet_eta.app:app --port 8000`
 Run (terminal 2): `curl -s localhost:8000/health`
 Expected: `{"status":"ok"}`. Stop the server (Ctrl-C).
 
-- [ ] **Step 4: Commit (if ruff applied fixes)**
+- [x] **Step 4: Commit (if ruff applied fixes)**
 
 ```bash
 git add -A

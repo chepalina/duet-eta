@@ -391,9 +391,36 @@ remaining_eta = max(predicted_total − elapsed, min_floor)
 |---|---|---|---|
 | Агрегаты (медленные) | `fs_table_agg` (`table_name`), `fs_endpoint_agg` (`endpoint_id`), `fs_queue_agg` (`queue_id`) | median/p90 duration, count, `historic_wait/exec_share` | раз в сутки |
 | Скользящие (быстрые) | `fs_endpoint_rolling` (`endpoint_id`) | `recent_avg_duration_60m`, `error_rate_5m` | каждые 10–15 мин |
-| Множители квантилей | `fs_strata_k` (`stratum`) | `k50/k90` | при `train_model` |
+| Множители квантилей | `fs_strata_k` (`stratum_level`, `stratum_value`) | `k50`, `k90`, `n` | при `train_model` |
 
 Острые сигналы (`queue_depth`, `priority`) в FS не хранятся — приходят в payload Duet API на запрос (§6.6). `endpoint.status` в фичах не участвует (§4.5).
+
+**DDL `fs_strata_k`** (контракт между `train_model` и сервисом):
+
+```sql
+CREATE TABLE fs_strata_k (
+    stratum_level  text             NOT NULL,  -- 'endpoint' | 'endpoint_type' | 'global'
+    stratum_value  text             NOT NULL,  -- '42' | 'greenplum' | '__all__'
+    k50            double precision NOT NULL,  -- p50 = raw × k50
+    k90            double precision NOT NULL,  -- p90 = raw × k90
+    n              integer          NOT NULL,  -- размер страты (порог надёжности §7.2)
+    updated_at     timestamptz      NOT NULL,
+    PRIMARY KEY (stratum_level, stratum_value)
+);
+```
+
+Лукап на serve — иерархический fallback с порогом `n ≥ 50` (§7.2):
+
+```python
+def lookup_k(endpoint_id, endpoint_type):
+    for level, value in [('endpoint',      str(endpoint_id)),
+                         ('endpoint_type', endpoint_type),
+                         ('global',        '__all__')]:
+        row = fs_strata_k.get((level, value))
+        if row and row.n >= 50:
+            return row.k50, row.k90
+    # строка ('global', '__all__') существует всегда → fallback гарантирован
+```
 
 ### 8.3 As-of для обучения (point-in-time, без утечки)
 

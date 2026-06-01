@@ -1,6 +1,6 @@
 # DUET ETA — черновик спецификации
 
-> **Статус:** Черновик. Согласованы: контекст, API-контракт (секция 1 дизайна), архитектура (секция 2 дизайна), черновой набор фичей, модели и обучение (секция 3 дизайна, §7), хранилище и батч-фичи (секция 4 дизайна, §8), observability (секция 5 дизайна, §9). Осталось: секция 6 (см. §10). Финальная спека будет записана в `docs/superpowers/specs/` после прохождения всех секций и согласования.
+> **Статус:** Черновик — **все 6 секций дизайна согласованы** (API §5; архитектура §6; модели и обучение §7; хранилище §8; observability §9; MVP scope §10). Открытые вопросы — §12. Следующий шаг: перенести финальную спеку в `docs/superpowers/specs/`, self-review, ревью, затем план реализации.
 
 **Дата:** 2026-05-13
 **Автор:** EM Data Platform
@@ -167,7 +167,7 @@ remaining_eta = max(predicted_total − elapsed, min_floor)
 - Скользящая средняя длительности выполнения по эндпоинту за последние N часов (`recent_avg_duration_60m`) — текущая скорость
 - Доля ошибок (`error_message` not null) за последние N минут (`error_rate_10m`) — прокси мягкой деградации
 
-`endpoint.status` как фича **не используется**: эндпоинты в `fail`/`pause` вне скоупа (§2.4), а среди работающих статус не варьируется. Все runtime-фичи выше реконструируемы из `task_status_history` — это критично для point-in-time обучения (§7.3). При мягкой деградации (эндпоинт ещё `ok`, но медленный) `recent_avg_duration` и `error_rate` растут согласованно → модель видит «более медленный режим» и увеличивает прогноз. На обучении эти фичи реконструируются из истории; на serve берутся из таблицы `endpoint_status` (§8.2), наполнение которой real-time-статусом пока открыто (§10).
+`endpoint.status` как фича **не используется**: эндпоинты в `fail`/`pause` вне скоупа (§2.4), а среди работающих статус не варьируется. Все runtime-фичи выше реконструируемы из `task_status_history` — это критично для point-in-time обучения (§7.3). При мягкой деградации (эндпоинт ещё `ok`, но медленный) `recent_avg_duration` и `error_rate` растут согласованно → модель видит «более медленный режим» и увеличивает прогноз. На обучении эти фичи реконструируются из истории; на serve берутся из таблицы `endpoint_status` (§8.2), наполнение которой real-time-статусом пока открыто (§12).
 
 ### 4.6 Не используем на v1
 
@@ -254,7 +254,7 @@ remaining_eta = max(predicted_total − elapsed, min_floor)
                                       │
                                       ├─▶ Postgres (serve-store):
                                       │       • fs_*_agg (офлайн-агрегаты)
-                                      │       • endpoint_status (наполнение TBD, §11)
+                                      │       • endpoint_status (наполнение TBD, §12)
                                       │       • strata_k (множители k50/k90)
                                       │       • model_artifact (бинарь LightGBM, грузится на старте)
                                       │       • audit_log (синхронный INSERT прогнозов)
@@ -265,7 +265,7 @@ remaining_eta = max(predicted_total − elapsed, min_floor)
             Greenplum (исходные данные Доставки)
               ├ Airflow batch_features_daily ─▶ Postgres (fs_*_agg)
               └ Airflow train_model          ─▶ Postgres (model_artifact + strata_k)   # v1: однократно
-            endpoint_status ◀─ наполнение real-time-статусом — НЕ ОПРЕДЕЛЕНО (§11)
+            endpoint_status ◀─ наполнение real-time-статусом — НЕ ОПРЕДЕЛЕНО (§12)
 ```
 
 ### 6.3 Компоненты
@@ -278,7 +278,7 @@ remaining_eta = max(predicted_total − elapsed, min_floor)
 | Predictor | `ETAPredictor` интерфейс. v1: SingleModelPredictor (LightGBM L2 на log-таргете; p50/p90 через эмпирические множители `k50/k90`) | LightGBM |
 | Audit Log writer | Синхронный INSERT в Postgres `audit_log` (§6.9); только по спрогнозированным задачам | psycopg |
 | Feature Store (агрегаты) | Офлайн-агрегаты по таблицам/эндпоинтам/очередям, пересчёт батчами | Postgres |
-| Serve store | `endpoint_status` (runtime, наполнение TBD §11), `strata_k`, `model_artifact` — serve-side чтение | Postgres |
+| Serve store | `endpoint_status` (runtime, наполнение TBD §12), `strata_k`, `model_artifact` — serve-side чтение | Postgres |
 | Source (история) | Исходные данные Доставки; источник батча и as-of обучения; serve не читает | Greenplum |
 | Audit Log table | Append-only история инференсов, позже джойнится с фактом завершения для обучения и анализа | Postgres |
 | Airflow DAGs | `batch_features` (агрегаты — раз в сутки); `train_model` — однократно/по требованию | Airflow |
@@ -289,7 +289,7 @@ remaining_eta = max(predicted_total − elapsed, min_floor)
 - Любой кэш (Redis / in-process) → в v1 не используем (единичные RPS)
 - Kafka producer для аудита → синхронный INSERT в Postgres
 - Stream Updater через Kafka → острые сигналы приходят в payload Duet API; состояние эндпоинта — из `endpoint_status` (§8.2)
-- Runtime State Store как отдельный сервис → не нужен; runtime-состояние эндпоинта вынесено в таблицу `endpoint_status` (§8.2) в Postgres. Наполнение real-time-статусом — открытый вопрос (§10)
+- Runtime State Store как отдельный сервис → не нужен; runtime-состояние эндпоинта вынесено в таблицу `endpoint_status` (§8.2) в Postgres. Наполнение real-time-статусом — открытый вопрос (§12)
 - Async параллелизм по задачам → последовательная обработка
 - MLflow Model Registry → таблица `model_artifact` в Postgres (бинарь bytea)
 - Версионирование моделей → один артефакт, откат через ручную замену файла. В audit log пишем `model_loaded_at` для базовой идентификации.
@@ -313,7 +313,7 @@ remaining_eta = max(predicted_total − elapsed, min_floor)
 ### 6.6 Runtime-фичи (упрощение под низкие RPS)
 
 - **Острые сигналы** (длина очереди, приоритеты) — приходят прямо в payload Duet API на каждый запрос. Статус эндпоинта в payload Duet API **не используется** — берётся из таблицы `endpoint_status` (§8.2), и отсев `fail`/`pause` идёт по ней.
-- **Состояние эндпоинта** (`recent_avg_duration_60m`, `error_rate_10m`, операционный `status`) — на serve читается из таблицы `endpoint_status` (§8.2). `task_status_history` даёт эти сигналы только исторически (для обучения), не «в моменте» → источник real-time-наполнения `endpoint_status` пока **открыт (§10)**.
+- **Состояние эндпоинта** (`recent_avg_duration_60m`, `error_rate_10m`, операционный `status`) — на serve читается из таблицы `endpoint_status` (§8.2). `task_status_history` даёт эти сигналы только исторически (для обучения), не «в моменте» → источник real-time-наполнения `endpoint_status` пока **открыт (§12)**.
 
 ### 6.7 Деплой
 
@@ -328,7 +328,7 @@ remaining_eta = max(predicted_total − elapsed, min_floor)
 |---|---|
 | Duet API | `503` — критическая |
 | Postgres `fs_*_agg` (агрегаты) | Глобальные дефолты (медианы по типам задач), точность падает, сервис работает |
-| `endpoint_status` (пустой/недоступен) | healthy-импутация: `status=ok`, `error_rate=0`, скорость=baseline → прогноз нормального режима (сбоев «не видим»), fail/pause-отсев не срабатывает. В v1 таблица пустая (наполнение TBD, §11) — штатный режим старта |
+| `endpoint_status` (пустой/недоступен) | healthy-импутация: `status=ok`, `error_rate=0`, скорость=baseline → прогноз нормального режима (сбоев «не видим»), fail/pause-отсев не срабатывает. В v1 таблица пустая (наполнение TBD, §12) — штатный режим старта |
 | Postgres `audit_log` | Логируем ошибку, ответ клиенту не блокируется |
 | Greenplum | Только офлайн: батч/обучение не обновляются; на serve **не влияет** (агрегаты уже в Postgres, модель+strata_k в памяти) |
 
@@ -422,7 +422,7 @@ CREATE INDEX ON audit_log (inference_ts);
 
 ### 7.6 Обучение (однократное в v1)
 
-- Модель обучается **один раз** на старте — на `done`-истории за последние 6 месяцев. Регулярного переобучения в v1 MVP нет (вынесено в v2, §10).
+- Модель обучается **один раз** на старте — на `done`-истории за последние 6 месяцев. Регулярного переобучения в v1 MVP нет (вынесено в v2, §12).
 - Запуск — разовый/ручной (Airflow `train_model` по требованию, не по расписанию). Инкрементального/онлайн-обучения нет.
 - **Гейт перед запуском в прод.** `train_model` гоняет валидацию (§7.4) и публикует артефакт, только если пройден порог над baseline. Не прошёл → не публикуем, разбираемся (бракованная модель в прод не уезжает).
 - Артефакт в Postgres: `model_artifact` (бинарь LightGBM) + `strata_k` (множители `k50/k90` по стратам). Без версионирования (§3.2e); в audit log пишем `model_loaded_at`.
@@ -444,7 +444,7 @@ CREATE INDEX ON audit_log (inference_ts);
 | Таблица (грейн) | Содержимое | Наполнение |
 |---|---|---|
 | `fs_table_agg` (`table_name`), `fs_endpoint_agg` (`endpoint_id`), `fs_queue_agg` (`queue_id`) | median/p90 duration, count, `historic_wait/exec_share` | раз в сутки (батч из Greenplum) |
-| `endpoint_status` (`endpoint_id`) | операционный `status`, `recent_avg_duration_60m`, `error_rate_10m` | **не определено (§11)** |
+| `endpoint_status` (`endpoint_id`) | операционный `status`, `recent_avg_duration_60m`, `error_rate_10m` | **не определено (§12)** |
 | `strata_k` (`stratum_level`, `stratum_value`) | `k50`, `k90`, `n` | при `train_model` |
 | `model_artifact` | бинарь LightGBM (bytea) | при `train_model` |
 | `audit_log` | прогнозы (§6.9) | на каждый прогноз |
@@ -453,7 +453,7 @@ CREATE INDEX ON audit_log (inference_ts);
 
 Острые сигналы (`queue_depth`, `priority`) нигде не хранятся — приходят в payload Duet API на запрос (§6.6).
 
-> **Состояние эндпоинта «в моменте» нельзя взять из `task_status_history`** — она годится только для исторической реконструкции на обучении (§8.3). Для serve нужна отдельная таблица `endpoint_status` с real-time-статусом. **Источник и механизм её наполнения пока не определены** — открытый вопрос (§10); до его решения serve-значения runtime-фичей эндпоинта недоступны. Операционный `status` используется для отсева `fail`/`pause`-задач (§2.4), не как фича модели.
+> **Состояние эндпоинта «в моменте» нельзя взять из `task_status_history`** — она годится только для исторической реконструкции на обучении (§8.3). Для serve нужна отдельная таблица `endpoint_status` с real-time-статусом. **Источник и механизм её наполнения пока не определены** — открытый вопрос (§12); до его решения serve-значения runtime-фичей эндпоинта недоступны. Операционный `status` используется для отсева `fail`/`pause`-задач (§2.4), не как фича модели.
 
 **DDL `endpoint_status`** (Postgres; структура задана, наполнение — TBD):
 
@@ -466,7 +466,7 @@ CREATE TABLE endpoint_status (
     updated_at               timestamptz,      -- момент актуальности снимка
     PRIMARY KEY (endpoint_id)
 );
--- НАПОЛНЕНИЕ НЕ ОПРЕДЕЛЕНО: источник real-time статуса эндпоинтов прорабатывается отдельно (§10).
+-- НАПОЛНЕНИЕ НЕ ОПРЕДЕЛЕНО: источник real-time статуса эндпоинтов прорабатывается отдельно (§12).
 ```
 
 **DDL `strata_k`** (Postgres; контракт между `train_model` и сервисом):
@@ -513,8 +513,8 @@ def lookup_k(endpoint_id, endpoint_type):
 - Тренировочный датасет строит отдельный GP-запрос: для каждой `done`-задачи агрегаты и скользящие считаются из `task_status_history` **строго до `created_dttm`** (оконные функции).
 - Текущие значения FS для обучения **не** используются (они для serve) — это отдельная ветка кода, но из того же источника.
 - Все runtime-фичи (`recent_avg_duration_60m`, `error_rate_10m`, `queue_depth`) реконструируемы из истории **для обучения**.
-- На **serve** эти runtime-сигналы эндпоинта читаются из `endpoint_status` (§8.2), а не из `task_status_history` — историческая таблица не отражает состояние «в моменте». Наполнение `endpoint_status` — открытый вопрос (§10).
-- **Считаем он-лайн** в одноразовом `train_model` (§7.6) — тяжесть запроса некритична, это разовый батч. Материализация snapshot-истории фичей в v1 **не** делается, отложена в v2 (нужна для регулярного переобучения и варианта B, §10).
+- На **serve** эти runtime-сигналы эндпоинта читаются из `endpoint_status` (§8.2), а не из `task_status_history` — историческая таблица не отражает состояние «в моменте». Наполнение `endpoint_status` — открытый вопрос (§12).
+- **Считаем он-лайн** в одноразовом `train_model` (§7.6) — тяжесть запроса некритична, это разовый батч. Материализация snapshot-истории фичей в v1 **не** делается, отложена в v2 (нужна для регулярного переобучения и варианта B, §12).
 - **Leakage-тест (обязательно):** автопроверка, что ни одна фича обучающей строки не использует записи с `timestamp ≥ created_dttm`. Дешёвая страховка от самого опасного класса багов point-in-time.
 
 ### 8.4 DAГи Airflow
@@ -524,7 +524,7 @@ def lookup_k(endpoint_id, endpoint_type):
 | `batch_features_daily` | из Greenplum-источника считает агрегаты → пишет `fs_*_agg` в **Postgres** | раз в сутки (ночью) |
 | `train_model` | as-of датасет (из Greenplum) → leakage-тест → обучение → гейт → публикация в **Postgres** (§7.6) | однократно (v1), по требованию |
 
-Наполнение `endpoint_status` отдельным DAG-ом/процессом — не определено (§10).
+Наполнение `endpoint_status` отдельным DAG-ом/процессом — не определено (§12).
 
 ### 8.5 Serve-time чтение
 
@@ -568,7 +568,7 @@ CREATE TABLE model_quality_metrics (
 ### 9.3 Operational-метрики (Grafana / Prometheus)
 
 Не в Postgres — Prometheus-скрейп FastAPI + Grafana:
-- RPS, латентность p50/p99, доля ошибок (5xx), доля `not_found`, **доля запросов с пустым `endpoint_status`** (runtime-фичи недоступны — дыра v1, §10).
+- RPS, латентность p50/p99, доля ошибок (5xx), доля `not_found`, **доля запросов с пустым `endpoint_status`** (runtime-фичи недоступны — дыра v1, §12).
 - Health/readiness: Duet API, Greenplum, Postgres.
 
 ### 9.4 Обработка ошибок и fallback
@@ -591,18 +591,69 @@ CREATE TABLE model_quality_metrics (
 
 ---
 
-## 10. TODO — оставшиеся секции дизайна
+## 10. MVP scope и план релизов (секция 6 дизайна — согласована)
 
-- [x] **Секция 1 — API контракт.** Согласована.
-- [x] **Секция 2 — Архитектура.** Согласована.
-- [x] **Секция 3 — Модели и обучение.** Согласована (см. §7).
-- [x] **Секция 4 — Хранилище и батч-вычисление фичей.** Согласована (см. §8).
-- [x] **Секция 5 — Обработка ошибок, fallback, observability.** Согласована (см. §9).
-- [ ] **Секция 6 — MVP scope и план релизов.** Что в v1, что в v2.
+### 10.1 v1 — в скоупе
+
+- API `POST /v1/eta` (`table_name [+ endpoint_id]` → `predictions[]` + `not_found[]`).
+- Единая LightGBM (L2 на log-таргете), `p50/p90` через `k50/k90`.
+- Обучение **однократно** на 6 мес истории, ручной запуск.
+- Вариант A: полный `T_total` − `elapsed` для всех активных статусов.
+- Хранилища: Greenplum (источник/история) + Postgres (агрегаты + serve-store).
+- Без кэша / ClickHouse / S3 / Kafka / Redis; один инстанс.
+- DAГи: `batch_features_daily`, `train_model` (однократно), `metrics_daily`.
+- Эвристический breakdown wait/exec; `audit_log` (Postgres); метрики качества (Postgres) + ops (Grafana/Prometheus).
+
+### 10.2 v1 — endpoint_status и реактивность
+
+- Алгоритмы пишутся так, будто `endpoint_status` наполнен (статус + runtime читаются из таблицы, **не из Duet API**).
+- В v1 таблица **пустая** → **healthy-импутация** (`status=ok`, `error_rate=0`, скорость=baseline) → прогноз нормального режима; fail/pause-отсев и runtime-реактивность по эндпоинту фактически не работают.
+- Реактивность v1 = нагрузка очереди (`queue_depth`) + статика + суточные агрегаты.
+- Наполнение `endpoint_status` real-time-статусом включается позже без смены контракта (§12).
+
+### 10.3 v1 — НЕ в скоупе (явно)
+
+runtime-реактивность по эндпоинту (до наполнения `endpoint_status`) · fail/pause-отсев (дремлет до наполнения) · дрейф-мониторинг · алерты · авто-переобучение · вариант B · каскадная/queueing модель · версионирование модели · честный breakdown · UI.
+
+### 10.4 v2 — backlog
+
+наполнение `endpoint_status` → runtime-реактивность + fail/pause · drift monitoring + alerts + auto-retrain · вариант B + материализация истории фичей + регулярный retrain · декомпозиция wait/exec, queueing · версионирование + `model_version` в API + canary.
+
+### 10.5 Порядок сборки v1
+
+1. Каркас сервиса (FastAPI, конфиг, health/readiness) + API-контракт (Pydantic) + **заглушка-предиктор**
+2. Resolver (Duet API) — контекст активных задач (без статуса эндпоинта)
+3. Feature Builder — payload + `fs_*_agg` + `endpoint_status` (healthy-импутация) из Postgres; cold-start fallback; `low_history`
+4. Offline: `batch_features_daily` (Greenplum→Postgres) + as-of training-запрос + **leakage-тест**
+5. `train_model` однократно: LGB + `strata_k` + гейт vs baseline → Postgres
+6. Predictor (загрузка `model_artifact`+`strata_k`, predict, elapsed-коррекция, breakdown) — замена заглушки
+7. super_task агрегация (sum/max по `task_x_task`)
+8. Запись `audit_log` (Postgres)
+9. `metrics_daily` (качество) + дашборд
+10. Деплой (контейнер, env `DUET_API_URL`+`SERVE_PG_DSN`, readiness)
+
+### 10.6 DoD v1
+
+- API по контракту (`predictions`/`not_found`, коды 200/404/503).
+- Модель прошла гейт (бьёт baseline ≥10% MedAPE на holdout, §7.4) + leakage-тест зелёный.
+- `audit_log` пишется; `metrics_daily` считает качество.
+- Пустой `endpoint_status` → healthy-импутация, сервис не падает.
+- Деплой воспроизводим (readiness: Duet API + Postgres).
 
 ---
 
-## 11. Открытые вопросы
+## 11. TODO — статус секций дизайна
+
+- [x] **Секция 1 — API контракт.** Согласована (§5).
+- [x] **Секция 2 — Архитектура.** Согласована (§6).
+- [x] **Секция 3 — Модели и обучение.** Согласована (§7).
+- [x] **Секция 4 — Хранилище и батч-вычисление фичей.** Согласована (§8).
+- [x] **Секция 5 — Обработка ошибок, fallback, observability.** Согласована (§9).
+- [x] **Секция 6 — MVP scope и план релизов.** Согласована (§10).
+
+---
+
+## 12. Открытые вопросы
 
 - **Наполнение таблицы `endpoint_status` real-time-статусом эндпоинтов — не определено.** `task_status_history` даёт состояние только исторически (для обучения), не «в моменте». Источник и механизм загрузки прорабатываются позже; до решения serve-значения runtime-фичей эндпоинта недоступны.
 - **Инструмент дашборда** для метрик качества (Superset?) — не зафиксирован. Метрики лежат в Postgres (`model_quality_metrics`), инструмент визуализации выбираем позже.

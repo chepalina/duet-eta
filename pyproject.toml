@@ -1,0 +1,28 @@
+[tool.poetry]
+name = "duet-eta"
+version = "0.1.0"
+description = "ETA prediction service for the Доставка данных platform"
+authors = ["Data Platform"]
+packages = [{ include = "duet_eta" }]
+
+[tool.poetry.dependencies]
+python = "^3.11"
+fastapi = "^0.115"
+pydantic = "^2.9"
+pydantic-settings = "^2.5"
+httpx = "^0.27"
+
+[tool.poetry.group.dev.dependencies]
+pytest = "^8.3"
+ruff = "^0.6"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[build-system]
+requires = ["poetry-core"]
+build-backend = "poetry.core.masonry.api"
